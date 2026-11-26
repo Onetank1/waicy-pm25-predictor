@@ -5,9 +5,9 @@ import requests
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error
 
-st.set_page_config(page_title="WAICY PM2.5 Spike Predictor", layout="wide")
+st.set_page_config(page_title="ClearSky AI", layout="wide")
 
-st.title("Local Air Quality (PM2.5) 6-Hour Spike Predictor")
+st.title("ClearSky AI: Local PM2.5 6-Hour Spike Predictor")
 st.markdown(
     "Predicts fine particulate matter (**PM2.5**) 6 hours ahead using real atmospheric "
     "and weather data via **scikit-learn Random Forest**."
@@ -21,7 +21,7 @@ lon = st.sidebar.number_input("Longitude", value=-122.5984, format="%.4f")
 spike_threshold = st.sidebar.slider(
     "Health Spike Alert Threshold (μg/m³)", min_value=10.0, max_value=55.0, value=25.0, step=2.5
 )
-horizon_hours = 6  # Predict 6 hours into the future
+horizon_hours = 6
 
 
 @st.cache_data(ttl=3600)
@@ -42,6 +42,9 @@ def fetch_and_prepare_data(latitude: float, longitude: float, horizon: int) -> p
     aq_resp = requests.get(aq_url, timeout=15).json()
     wx_resp = requests.get(wx_url, timeout=15).json()
 
+    if "hourly" not in aq_resp or "hourly" not in wx_resp:
+        return pd.DataFrame()
+
     df_aq = pd.DataFrame(aq_resp["hourly"])
     df_wx = pd.DataFrame(wx_resp["hourly"])
 
@@ -49,12 +52,9 @@ def fetch_and_prepare_data(latitude: float, longitude: float, horizon: int) -> p
     df["time"] = pd.to_datetime(df["time"])
     df["hour_of_day"] = df["time"].dt.hour
 
-    # Feature engineering: recent trends help the model spot rising smoke or traffic buildup
     df["pm2_5_lag_1h"] = df["pm2_5"].shift(1)
     df["pm2_5_lag_3h"] = df["pm2_5"].shift(3)
     df["pm2_5_change_3h"] = df["pm2_5"] - df["pm2_5_lag_3h"]
-
-    # Target variable: actual PM2.5 value 'horizon' hours later
     df["target_pm2_5"] = df["pm2_5"].shift(-horizon)
     return df
 
@@ -62,6 +62,10 @@ def fetch_and_prepare_data(latitude: float, longitude: float, horizon: int) -> p
 # --- LOAD DATA ---
 with st.spinner(f"Fetching 90 days of live sensor & weather data for {city_name}..."):
     raw_df = fetch_and_prepare_data(lat, lon, horizon_hours)
+
+if raw_df.empty:
+    st.error("Could not load data for these coordinates right now. Please check latitude/longitude or try again.")
+    st.stop()
 
 feature_cols = [
     "pm2_5",
@@ -78,7 +82,6 @@ feature_cols = [
     "pm2_5_change_3h",
 ]
 
-# Separate live current rows (where target_pm2_5 is NaN because the future hasn't happened yet)
 trainable_df = raw_df.dropna(subset=feature_cols + ["target_pm2_5"]).copy()
 latest_row = raw_df.dropna(subset=feature_cols).iloc[[-1]].copy()
 
@@ -94,7 +97,6 @@ X_test, y_test = test_df[feature_cols], test_df["target_pm2_5"]
 model = RandomForestRegressor(n_estimators=120, max_depth=12, random_state=42, n_jobs=-1)
 model.fit(X_train, y_train)
 
-# Evaluate model vs. Naive Baseline ("Future PM2.5 = Current PM2.5")
 test_preds = model.predict(X_test)
 model_mae = mean_absolute_error(y_test, test_preds)
 baseline_mae = mean_absolute_error(y_test, test_df["pm2_5"])
@@ -149,10 +151,15 @@ st.bar_chart(importances)
 # --- INTERACTIVE "WHAT-IF" SIMULATOR ---
 st.subheader("3. Interactive 'What-If' Wildfire Smoke Simulator")
 st.caption("Adjust current conditions below to demo how the AI reacts to sudden smoke or stagnant wind.")
+
+default_pm25 = float(np.clip(current_pm25, 0.0, 150.0))
+default_wind = float(np.clip(latest_row["wind_speed_10m"].values[0], 0.0, 50.0))
+default_co = float(np.clip(latest_row["carbon_monoxide"].values[0], 50.0, 1500.0))
+
 sim_col1, sim_col2, sim_col3 = st.columns(3)
-sim_pm25 = sim_col1.slider("Simulated Current PM2.5 (μg/m³)", 0.0, 150.0, current_pm25)
-sim_wind = sim_col2.slider("Simulated Wind Speed (km/h)", 0.0, 50.0, float(latest_row["wind_speed_10m"].values[0]))
-sim_co = sim_col3.slider("Simulated Carbon Monoxide (μg/m³)", 100.0, 1500.0, float(latest_row["carbon_monoxide"].values[0]))
+sim_pm25 = sim_col1.slider("Simulated Current PM2.5 (μg/m³)", 0.0, 150.0, default_pm25)
+sim_wind = sim_col2.slider("Simulated Wind Speed (km/h)", 0.0, 50.0, default_wind)
+sim_co = sim_col3.slider("Simulated Carbon Monoxide (μg/m³)", 50.0, 1500.0, default_co)
 
 sim_input = latest_row[feature_cols].copy()
 sim_input["pm2_5"] = sim_pm25
